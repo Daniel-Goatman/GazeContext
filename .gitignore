@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+.DS_Store
+.venv-gaze/
+.venv/
+models/
+sessions/
+captures/
+dist/
+calibration.json
+nose_calibration.json
+gaze-context.log
+*.xcodeproj
+DerivedData/
+__pycache__/
+*.pyc
