@@ -2,6 +2,7 @@
 .swiftpm/
 .DS_Store
 .venv-gaze/
+.venv-parakeet
 .venv/
 models/
 sessions/

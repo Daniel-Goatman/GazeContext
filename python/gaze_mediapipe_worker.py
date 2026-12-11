@@ -175,6 +175,16 @@ def run_simulated(frames: int, fps: float) -> int:
     return 0
 
 
+def _read_exact(stream, n: int) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def run_live(
     model_path: Path,
     calibration_path: Optional[Path],
@@ -183,7 +193,9 @@ def run_live(
     fps: float,
     frames: int,
     eye_assist_gain: float,
+    stdin_jpeg: bool = False,
 ) -> int:
+    import struct
     import cv2
     import mediapipe as mp
     import numpy as np
@@ -210,14 +222,12 @@ def run_live(
     )
     landmarker = mp_vision.FaceLandmarker.create_from_options(options)
 
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        sys.stderr.write(f"[gaze_mediapipe_worker] Failed to open camera index {camera_index}\n")
-        return 3
-
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS, fps)
+    cap = None
+    if not stdin_jpeg:
+        cap = cv2.VideoCapture(camera_index)
+        if not cap.isOpened():
+            sys.stderr.write(f"[gaze_mediapipe_worker] Failed to open camera index {camera_index}\n")
+            return 3
 
     # Crisp One-Euro smoothing: higher min_cutoff & beta keep head turns responsive
     # (no syrupy/floaty lag) while still damping micro-tremor during stillness.
@@ -237,13 +247,28 @@ def run_live(
     last_ts_ms = -1
     emitted = 0
     last_cal_check = t0
+    stdin_buf = sys.stdin.buffer if stdin_jpeg else None
 
     try:
         while frames <= 0 or emitted < frames:
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                time.sleep(0.01)
-                continue
+            if stdin_jpeg:
+                header = _read_exact(stdin_buf, 4)
+                if header is None:
+                    break
+                (length,) = struct.unpack(">I", header)
+                if length == 0 or length > 20_000_000:
+                    continue
+                jpeg_bytes = _read_exact(stdin_buf, length)
+                if jpeg_bytes is None:
+                    break
+                bgr = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if bgr is None:
+                    continue
+            else:
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    time.sleep(0.01)
+                    continue
 
             now = time.monotonic()
             elapsed = now - t0
@@ -363,7 +388,8 @@ def run_live(
             )
             emitted += 1
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
         landmarker.close()
 
     return 0
@@ -375,6 +401,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="MediaPipe 3D Nose-Arrow Gaze Worker")
     parser.add_argument("--simulate", action="store_true", help="Emit simulated JSONL gaze samples")
+    parser.add_argument("--stdin-jpeg", action="store_true", help="Read length-prefixed JPEG frames from stdin (shared macOS AVCaptureSession mode)")
     parser.add_argument("--frames", type=int, default=0, help="Stop after N frames (0 = run forever)")
     parser.add_argument("--fps", type=float, default=30.0, help="Target FPS")
     parser.add_argument("--camera", type=int, default=0, help="OpenCV camera index")
@@ -395,6 +422,7 @@ def main() -> int:
         fps=args.fps,
         frames=args.frames,
         eye_assist_gain=args.eye_assist_gain,
+        stdin_jpeg=args.stdin_jpeg,
     )
 
 

@@ -42,6 +42,7 @@ public struct ContextChunk: Codable, Sendable, Equatable, Identifiable {
 /// points back to its existing `[ctx-N]` identifier instead of duplicating content.
 public final class ContextIndex: @unchecked Sendable {
     public private(set) var chunks: [ContextChunk] = []
+    private var cachedTokens: [Set<String>] = []
     public let similarityThreshold: Double
     private var nextID: Int = 1
 
@@ -72,13 +73,14 @@ public final class ContextIndex: @unchecked Sendable {
             return (empty, false)
         }
 
+        let incomingTokens = Self.tokenizeNormalized(normalized)
         var bestIndex: Int?
         var bestScore: Double = 0.0
 
         for (idx, existing) in chunks.enumerated() {
-            let existingNorm = Self.normalizeText(existing.text)
-            let jaccard = Self.textSimilarity(normalized, existingNorm)
-            let containment = Self.tokenOverlapCoefficient(normalized, existingNorm)
+            let existingTokens = cachedTokens[idx]
+            let jaccard = Self.jaccard(incomingTokens, existingTokens)
+            let containment = Self.overlapCoefficient(incomingTokens, existingTokens)
             let spatialOverlap = existing.boundingBox.iou(with: block.boundingBox) > 0.15
                 || existing.boundingBox.distance(to: block.boundingBox.center) < 0.08
                 || block.boundingBox.distance(to: existing.boundingBox.center) < 0.08
@@ -105,6 +107,7 @@ public final class ContextIndex: @unchecked Sendable {
             updated.visitCount += 1
             if block.text.count > updated.text.count {
                 updated.text = block.text
+                cachedTokens[idx] = incomingTokens
             }
             if updated.screenshotFilename == nil, let screenshotFilename {
                 updated.screenshotFilename = screenshotFilename
@@ -128,11 +131,30 @@ public final class ContextIndex: @unchecked Sendable {
             screenshotFilename: screenshotFilename
         )
         chunks.append(chunk)
+        cachedTokens.append(incomingTokens)
         return (chunk, true)
     }
 
     public func chunk(for id: String) -> ContextChunk? {
         chunks.first { $0.id == id }
+    }
+
+    private static func tokenizeNormalized(_ normalized: String) -> Set<String> {
+        Set(normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+    }
+
+    private static func jaccard(_ a: Set<String>, _ b: Set<String>) -> Double {
+        if a.isEmpty && b.isEmpty { return 1.0 }
+        if a.isEmpty || b.isEmpty { return 0.0 }
+        let inter = a.intersection(b).count
+        let union = a.union(b).count
+        return Double(inter) / Double(union)
+    }
+
+    private static func overlapCoefficient(_ a: Set<String>, _ b: Set<String>) -> Double {
+        let denom = min(a.count, b.count)
+        guard denom > 0 else { return 0.0 }
+        return Double(a.intersection(b).count) / Double(denom)
     }
 
     /// Computes token-level Jaccard similarity between two normalized strings.

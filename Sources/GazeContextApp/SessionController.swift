@@ -25,6 +25,7 @@ final class GazeContextSessionController {
     )
     private let screenCapturer = ScreenFrameCapturer(targetFPS: 3.0)
     private let faceExtractor = VisionFaceLandmarkExtractor()
+    private let sharedCameraFeeder = SharedCameraFrameFeeder(maxFPS: 28.0, maxWidth: 960, jpegQuality: 0.72)
     private let calibrationController = CalibrationOverlayController()
     private let micRecorder = MicrophoneRecorder()
     private let parakeetClient = ParakeetTranscriptionClient()
@@ -113,6 +114,9 @@ final class GazeContextSessionController {
     private var lastActiveAppName: String?
     private var scrollOffsetY: Double = 0.0
     private var lastScrollEventTime: TimeInterval = 0.0
+    private var lastTimelineRecordTime: TimeInterval = -.infinity
+    private var lastRecordedBlockID: String?
+    private var lastStatusMessage: String?
     private var demoTimer: Timer?
     private var sessionStartTime: TimeInterval?
     private var sessionID: String?
@@ -160,6 +164,7 @@ final class GazeContextSessionController {
             arguments: [
                 "-u",
                 scriptPath,
+                "--stdin-jpeg",
                 "--mode", selectedMode,
                 "--fps", "30",
                 "--model", modelPath,
@@ -190,7 +195,10 @@ final class GazeContextSessionController {
 
         do {
             let client = ExternalGazeWorkerClient(config: makeMediaPipeWorkerConfig(mode: "nose"))
-            let result = try await calibrationController.runMediaPipeFivePointCalibration(using: client) { [weak self] msg in
+            let result = try await calibrationController.runMediaPipeFivePointCalibration(
+                using: client,
+                cameraFeeder: sharedCameraFeeder
+            ) { [weak self] msg in
                 self?.onStatusChange?(msg)
             }
             let payload: [String: Any] = [
@@ -285,6 +293,9 @@ final class GazeContextSessionController {
         self.gazeFrameCount = 0
         self.winkCaptureCount = 0
         self.sessionWinkCaptures = []
+        self.lastTimelineRecordTime = -.infinity
+        self.lastRecordedBlockID = nil
+        self.lastStatusMessage = nil
         self.sessionStartTime = ProcessInfo.processInfo.systemUptime
         self.isSessionActive = true
 
@@ -340,6 +351,7 @@ final class GazeContextSessionController {
         let targetPIDAtStop = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
         stopScrollMonitor()
+        sharedCameraFeeder.stop()
         gazeTask?.cancel()
         gazeTask = nil
         gazeWorkerClient?.stop()
@@ -639,6 +651,7 @@ final class GazeContextSessionController {
     }
 
     private func restartMediaPipeGazeStream() {
+        sharedCameraFeeder.stop()
         gazeTask?.cancel()
         gazeWorkerClient?.stop()
         let client = ExternalGazeWorkerClient(config: makeMediaPipeWorkerConfig())
@@ -647,9 +660,13 @@ final class GazeContextSessionController {
 
         gazeTask = Task { [weak self] in
             guard let self else { return }
-            self.logLine("Starting MediaPipe 3D gaze worker (mode=\(modeLabel))...")
+            self.logLine("Starting MediaPipe 3D gaze worker via shared AVCaptureSession (mode=\(modeLabel))...")
             do {
-                for try await frame in client.startDetailed() {
+                let stream = client.startDetailed()
+                try await self.sharedCameraFeeder.start(requestPermission: true) { jpegData in
+                    client.sendLengthPrefixedFrame(jpegData)
+                }
+                for try await frame in stream {
                     if Task.isCancelled { break }
                     await self.handleMediaPipeFrame(frame)
                 }
@@ -661,6 +678,7 @@ final class GazeContextSessionController {
                     }
                 }
             }
+            self.sharedCameraFeeder.stop()
         }
     }
 
@@ -743,24 +761,34 @@ final class GazeContextSessionController {
                            latestBlocks.count, lockLabel))
         }
 
-        // Only index meaningful gazed text blocks (>= 1.2s dwell & >= 15 chars) so the
-        // Context Index stays crisp and free of 1-word UI fragments.
+        // Only index meaningful gazed text blocks (>= 1.2s dwell & >= 15 chars), and throttle
+        // timeline indexing to transitions or 2 Hz (instead of 30 Hz) so MainActor stays O(1)
+        // even during long 30+ minute sessions.
         if hasClearFocus,
            let block = state.lockedBlock,
            state.dwellDuration >= 1.2,
            block.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 15 {
-            if let record = timeline.record(state: state, screenshotFilenameProvider: { [weak self] ctxID in
-                guard let self, let dir = self.sessionDirURL else { return nil }
-                let filename = "\(ctxID).png"
-                let url = dir.appendingPathComponent(filename)
-                do {
-                    try self.screenCapturer.cropAndSaveLatest(normalizedRect: block.boundingBox, to: url)
-                    return filename
-                } catch {
-                    return nil
+            let blockChanged = (block.id != lastRecordedBlockID)
+            if blockChanged || (now - lastTimelineRecordTime) >= 0.5 {
+                lastTimelineRecordTime = now
+                lastRecordedBlockID = block.id
+                if let record = timeline.record(state: state, screenshotFilenameProvider: { [weak self] ctxID in
+                    guard let self, let dir = self.sessionDirURL else { return nil }
+                    let filename = "\(ctxID).png"
+                    let url = dir.appendingPathComponent(filename)
+                    do {
+                        try self.screenCapturer.cropAndSaveLatest(normalizedRect: block.boundingBox, to: url)
+                        return filename
+                    } catch {
+                        return nil
+                    }
+                }) {
+                    let statusText = "Recording [\(record.chunk.id)]"
+                    if statusText != lastStatusMessage {
+                        lastStatusMessage = statusText
+                        onStatusChange?(statusText)
+                    }
                 }
-            }) {
-                onStatusChange?("Recording [\(record.chunk.id)]")
             }
         }
     }

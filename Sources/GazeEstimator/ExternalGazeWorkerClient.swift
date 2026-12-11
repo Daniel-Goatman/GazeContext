@@ -104,7 +104,11 @@ public struct ExternalGazeDetailedFrame: Codable, Sendable, Equatable {
 public final class ExternalGazeWorkerClient: @unchecked Sendable {
     public let config: ExternalGazeWorkerConfig
     private let lock = NSLock()
+    private let stdinWriteQueue = DispatchQueue(label: "com.gazecontext.gazeworker.stdin", qos: .userInitiated)
     private var process: Process?
+    private var stdinPipe: Pipe?
+    private var isStdinWriteInFlight = false
+    private var pendingLatestJPEG: Data?
 
     public init(config: ExternalGazeWorkerConfig) {
         self.config = config
@@ -114,10 +118,64 @@ public final class ExternalGazeWorkerClient: @unchecked Sendable {
         stop()
     }
 
+    /// Writes a 4-byte big-endian length-prefixed JPEG frame to the running worker's stdin
+    /// using a single-slot latest-frame mailbox (drops stale frames if MediaPipe is busy so
+    /// latency stays constant O(1) regardless of session duration).
+    public func sendLengthPrefixedFrame(_ jpegData: Data) {
+        guard !jpegData.isEmpty else { return }
+        let shouldSchedule: Bool = lock.withLock {
+            guard let proc = self.process, proc.isRunning, self.stdinPipe != nil else {
+                return false
+            }
+            self.pendingLatestJPEG = jpegData
+            if self.isStdinWriteInFlight {
+                return false
+            }
+            self.isStdinWriteInFlight = true
+            return true
+        }
+        guard shouldSchedule else { return }
+
+        stdinWriteQueue.async { [weak self] in
+            self?.drainLatestStdinFrame()
+        }
+    }
+
+    private func drainLatestStdinFrame() {
+        while true {
+            let next: (Data, Pipe)? = lock.withLock {
+                guard let proc = self.process, proc.isRunning,
+                      let pipe = self.stdinPipe,
+                      let data = self.pendingLatestJPEG else {
+                    self.isStdinWriteInFlight = false
+                    self.pendingLatestJPEG = nil
+                    return nil
+                }
+                self.pendingLatestJPEG = nil
+                return (data, pipe)
+            }
+            guard let (jpegData, pipe) = next else { return }
+
+            var lengthBE = UInt32(jpegData.count).bigEndian
+            var packet = Data(bytes: &lengthBE, count: 4)
+            packet.append(jpegData)
+            do {
+                try pipe.fileHandleForWriting.write(contentsOf: packet)
+            } catch {
+                lock.withLock {
+                    self.isStdinWriteInFlight = false
+                    self.pendingLatestJPEG = nil
+                }
+                return
+            }
+        }
+    }
+
     /// Streams full `ExternalGazeDetailedFrame` records (including raw 3D `ray` cm coordinates and blink scores).
+    /// Uses `.bufferingNewest(2)` so the consumer always sees the freshest gaze point with zero queue lag.
     public func startDetailed() -> AsyncThrowingStream<ExternalGazeDetailedFrame, Error> {
         let config = self.config
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(2)) { continuation in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: config.executablePath)
             proc.arguments = config.arguments
@@ -132,13 +190,16 @@ public final class ExternalGazeWorkerClient: @unchecked Sendable {
                 proc.environment = merged
             }
 
+            let stdinPipe = Pipe()
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
+            proc.standardInput = stdinPipe
             proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
 
             self.lock.withLock {
                 self.process = proc
+                self.stdinPipe = stdinPipe
             }
 
             do {
@@ -299,9 +360,14 @@ public final class ExternalGazeWorkerClient: @unchecked Sendable {
     public func stop() {
         lock.lock()
         let proc = process
+        let inPipe = stdinPipe
         process = nil
+        stdinPipe = nil
+        pendingLatestJPEG = nil
+        isStdinWriteInFlight = false
         lock.unlock()
 
+        try? inPipe?.fileHandleForWriting.close()
         if let proc, proc.isRunning {
             proc.terminate()
         }

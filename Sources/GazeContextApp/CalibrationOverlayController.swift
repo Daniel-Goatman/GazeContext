@@ -16,6 +16,7 @@ final class CalibrationOverlayController {
     /// (impossible to overfit!) and returns `(wx, wy)`.
     func runMediaPipeFivePointCalibration(
         using workerClient: ExternalGazeWorkerClient,
+        cameraFeeder: SharedCameraFrameFeeder,
         onProgress: ((String) -> Void)? = nil
     ) async throws -> (wx: [Double], wy: [Double], sampleCount: Int) {
         let targets: [NormalizedPoint] = [
@@ -33,6 +34,11 @@ final class CalibrationOverlayController {
 
         let stream = workerClient.startDetailed()
         defer { workerClient.stop() }
+
+        try await cameraFeeder.start(requestPermission: true) { jpegData in
+            workerClient.sendLengthPrefixedFrame(jpegData)
+        }
+        defer { cameraFeeder.stop() }
 
         var designRows: [[Double]] = []
         var targetsX: [Double] = []
